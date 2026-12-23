@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fog</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0d10; color: #eef1f4;
+    font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; overflow: hidden; }
+  canvas#screen { position: fixed; inset: 0; width: 100%; height: 100%; display: none; }
+  video#cam { display: none; }
+
+  /* STATUS MESSAGE (loading / errors) */
+  #status { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%);
+    color: #fff; background: rgba(0,0,0,0.5); padding: 8px 16px; border-radius: 999px;
+    font-size: 14px; display: none; max-width: 90vw; text-align: center; }
+
+  /* DEBUG READOUT (press D) */
+  #debug { position: fixed; left: 14px; top: 12px; display: none; white-space: pre;
+    font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; color: #fff;
+    background: rgba(0,0,0,0.5); padding: 6px 10px; border-radius: 6px; }
+
+  /* START SCREEN */
+  #start { position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 18px; text-align: center; padding: 24px; }
+  #start h1 { font-size: 56px; font-weight: 300; letter-spacing: 0.12em; margin: 0; }
+  #start p { margin: 0; max-width: 380px; line-height: 1.5; color: #aab2bb; font-size: 15px; }
+  #go { font: inherit; font-size: 16px; padding: 14px 34px; border-radius: 999px; cursor: pointer;
+    color: #eef1f4; background: rgba(255,255,255,0.10); border: 1px solid rgba(255,255,255,0.35); }
+  #go:hover { background: rgba(255,255,255,0.18); }
+  #error { color: #ffb4a8; min-height: 1.5em; max-width: 420px; font-size: 14px; }
+</style>
+<!-- Pinned version on purpose: unpinned MediaPipe builds can be broken -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_detection@0.4.1646425229/face_detection.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+</head>
+<body>
+
+<div id="start">
+  <h1>fog</h1>
+  <p>Your camera becomes a fogged-up mirror. Everything runs in your browser. No video, audio, or data ever leaves this machine.</p>
+  <button id="go">Start</button>
+  <div id="error"></div>
+</div>
+
+<video id="cam" playsinline muted></video>
+<canvas id="screen"></canvas>
+<div id="debug"></div>
+<div id="status"></div>
+
+<script>
+'use strict';
+
+// ---------- Grab the page elements we need ----------
+const startEl = document.getElementById('start');
+const goBtn   = document.getElementById('go');
+const errorEl = document.getElementById('error');
+const video   = document.getElementById('cam');
+const canvas  = document.getElementById('screen');
+const ctx     = canvas.getContext('2d');
+
+let stream = null;     // the live camera + mic
+let rafId  = null;     // the id of our animation loop, so we can stop it
+let DPR = 1;           // device pixel ratio (capped at 2)
+
+// ---------- Tuned values from the spec ----------
+const FOG_START   = 0.55;               // how foggy it is on load
+const FROST_BLUR  = 18;                 // CSS pixels (we multiply by DPR when drawing)
+const FROST_BRIGHT = 1.18;
+const FROST_TINT  = 'rgb(242,238,231)';
+const FROST_WHITE = 0.62;               // how much tint is mixed over the blurred camera
+
+// ---------- Two hidden canvases (never shown directly) ----------
+// fogCanvas: remembers how much fog is at each pixel (only its alpha matters)
+// frostCanvas: the blurred, brightened, tinted camera, cut by the fog
+const fogCanvas   = document.createElement('canvas');
+const fogCtx      = fogCanvas.getContext('2d');
+const frostCanvas = document.createElement('canvas');
+const frostCtx    = frostCanvas.getContext('2d');
+
+// ---------- Fill the fog canvas with its starting fog ----------
+function resetFog() {
+  fogCtx.clearRect(0, 0, fogCanvas.width, fogCanvas.height);
+  fogCtx.fillStyle = 'rgba(255,255,255,' + FOG_START + ')';
+  fogCtx.fillRect(0, 0, fogCanvas.width, fogCanvas.height);
+}
+
+// ---------- Size everything for sharp pixels on retina screens ----------
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.round(window.innerWidth  * DPR);
+  const h = Math.round(window.innerHeight * DPR);
+  canvas.width = fogCanvas.width = frostCanvas.width = w;
+  canvas.height = fogCanvas.height = frostCanvas.height = h;
+  resetFog();   // resizing a canvas wipes it, so refill the fog
+}
+window.addEventListener('resize', resize);
+
+// ---------- Breath: listen to the microphone ----------
+// Lower numbers = more sensitive. (The original spec used 0.0025 / 0.003.)
+const BREATH_TRIGGER = 0.00012;  // level must beat the noise floor by this much
+const BREATH_FULL    = 0.0004;   // ...and by this much for full strength
+const KEY_QUIET_MS   = 300;      // ignore the mic this long after any keystroke
+const debugEl = document.getElementById('debug');
+const statusEl = document.getElementById('status');
+let handRatio = 0;   // latest pinch ratio, shown in the D readout
+
+function setStatus(text) {
+  statusEl.textContent = text;
+  statusEl.style.display = text ? 'block' : 'none';
+}
+
+let audioCtx = null, analyser = null, micBuf = null;
+let noiseFloor = null;           // the room's background noise level, learned as we go
+let micLevel = 0, breathStrength = 0;
+let lastKeyTime = 0;
+let spaceHeld = false;
+let frameCount = 0;
+let showDebug = false;
+
+function setupAudio(s) {
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const src = audioCtx.createMediaStreamSource(s);
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 1024;
+  micBuf = new Float32Array(analyser.fftSize);
+  src.connect(analyser);         // not connected to the speakers, so no echo
+  noiseFloor = null;
+}
+
+// Loudness right now: root-mean-square of the latest slice of sound
+function readMic() {
+  analyser.getFloatTimeDomainData(micBuf);
+  let sum = 0;
+  for (let i = 0; i < micBuf.length; i++) sum += micBuf[i] * micBuf[i];
+  return Math.sqrt(sum / micBuf.length);
+}
+
+function updateBreath() {
+  if (!analyser) return;
+  // smooth the level a little, so tiny random wobbles don't count as breath
+  const raw = readMic();
+  micLevel = noiseFloor === null ? raw : micLevel * 0.4 + raw * 0.6;
+  if (noiseFloor === null) noiseFloor = micLevel;
+
+  // The floor falls fast (5% per frame) but rises very slowly (0.08% per frame),
+  // so one quiet moment can't pin it and a long breath can't raise it quickly.
+  if (micLevel < noiseFloor) noiseFloor += (micLevel - noiseFloor) * 0.05;
+  else                       noiseFloor += (micLevel - noiseFloor) * 0.0008;
+
+  const typing = performance.now() - lastKeyTime < KEY_QUIET_MS;
+  if (spaceHeld) {
+    breathStrength = 1;          // hold Space to fog without breathing
+  } else if (typing) {
+    breathStrength = 0;          // key clacks are not breath
+  } else {
+    const over = micLevel - noiseFloor - BREATH_TRIGGER;
+    breathStrength = Math.min(Math.max(over / (BREATH_FULL - BREATH_TRIGGER), 0), 1);
+  }
+
+  frameCount++;
+  // while drawing, pause fogging, or the pen erases and the fog refills at once
+  if (breathStrength > 0 && !penDown && frameCount % 2 === 0) scatterBreath(breathStrength);
+
+  if (showDebug) {
+    debugEl.textContent =
+      'level   ' + micLevel.toFixed(4) + '\n' +
+      'floor   ' + noiseFloor.toFixed(4) + '\n' +
+      'needs   ' + (noiseFloor + BREATH_TRIGGER).toFixed(4) + '\n' +
+      'breath  ' + breathStrength.toFixed(2) + '\n' +
+      'face    ' + (faceReady ? 'ready' : 'loading') + '\n' +
+      'hands   ' + (handsReady ? 'ready' : 'loading') + '\n' +
+      'pinch   ' + (performance.now() - lastSeen < 250 ? handRatio.toFixed(2) : 'no hand') +
+      (penDown ? '  PEN DOWN' : '');
+  }
+}
+
+// Add one soft white blob to the fog canvas (source-over = adds fog)
+function stampFog(x, y, r, alpha) {
+  const g = fogCtx.createRadialGradient(x, y, r * 0.4, x, y, r);
+  g.addColorStop(0, 'rgba(255,255,255,' + alpha + ')');
+  g.addColorStop(1, 'rgba(255,255,255,0)');
+  fogCtx.fillStyle = g;
+  fogCtx.fillRect(x - r, y - r, r * 2, r * 2);
+}
+
+// One breath = 12 soft blobs. Low opacity each, so overlap builds density.
+function scatterBreath(strength) {
+  const W = fogCanvas.width, H = fogCanvas.height;
+  const reach = Math.min(W, H) * 0.43;
+  const cx = fogCenter.x, cy = fogCenter.y;   // follows your mouth
+  for (let i = 0; i < 12; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const d = Math.sqrt(Math.random()) * reach;
+    const x = cx + Math.cos(a) * d * 1.45;        // breath drifts sideways
+    const y = cy + reach * 0.15 + Math.sin(a) * d; // and falls a little
+    const r = reach * (0.25 + Math.random() * 0.2);
+    stampFog(x, y, r, 0.36 * strength);
+  }
+}
+
+// ---------- Face: find the mouth so fog blooms from it ----------
+const FACE_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/face_detection@0.4.1646425229/';
+let faceDetector = null, faceReady = false, faceBusy = false;
+let fogCenter   = { x: 0, y: 0 };   // where breath fog blooms (canvas pixels)
+let mouthTarget = { x: 0, y: 0 };   // where the mouth really is
+
+function initFace() {
+  faceDetector = new FaceDetection({ locateFile: f => FACE_URL + f });
+  faceDetector.setOptions({ model: 'short', minDetectionConfidence: 0.5 });
+  faceDetector.onResults(onFace);
+  return faceDetector.initialize().then(() => { faceReady = true; });
+}
+
+// MediaPipe gives positions as 0..1 inside the camera picture.
+// Convert to screen pixels, using the same cover-fit and mirror as drawCamera.
+function onFace(results) {
+  if (!results.detections || !results.detections.length) return;
+  const mouth = results.detections[0].landmarks[3];   // landmark 3 = mouth centre
+  const W = canvas.width, H = canvas.height;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const s = Math.max(W / vw, H / vh);
+  mouthTarget.x = W - ((W - vw * s) / 2 + mouth.x * vw * s);   // "W -" = mirror
+  mouthTarget.y = (H - vh * s) / 2 + mouth.y * vh * s;
+}
+
+function updateFace() {
+  // look for the face every 5th frame, and only if the last look has finished
+  if (faceReady && !faceBusy && frameCount % 5 === 0) {
+    faceBusy = true;
+    faceDetector.send({ image: video }).finally(() => { faceBusy = false; });
+  }
+  // ease the fog centre toward the mouth so it trails instead of snapping
+  fogCenter.x += (mouthTarget.x - fogCenter.x) * 0.4;
+  fogCenter.y += (mouthTarget.y - fogCenter.y) * 0.4;
+}
+
+// ---------- Hands: pinch to draw on the fog ----------
+const HANDS_URL  = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/';
+const PINCH_DOWN = 0.32;   // pinch tighter than this = pen down (spec: 0.22)
+const PINCH_UP   = 0.50;   // open wider than this = pen up (spec: 0.38)
+let brushRadius  = 15;     // CSS pixels
+
+let handsDetector = null, handsReady = false, handsBusy = false;
+let penDown = false, newStroke = false, releasedSince = 0;
+let lastStrokeEnd = -99999, lastStrokePt = null, pinchSmooth = 0;
+const RELEASE_MS = 180;   // pinch must stay open this long before the pen lifts
+let lastSeen = -99999;                      // when a hand was last seen (ms)
+let handTarget = { x: 0, y: 0 };            // raw pinch point from the tracker
+let ease  = { x: 0, y: 0 };                 // smoothing pass 1 (0.45)
+let brush = { x: 0, y: 0 };                 // smoothing pass 2 (0.22), this draws
+let star  = { x: 0, y: 0 };                 // the glowing star (0.55)
+let pts = [];                               // points of the current stroke
+
+function initHands() {
+  handsDetector = new Hands({ locateFile: f => HANDS_URL + f });
+  handsDetector.setOptions({
+    maxNumHands: 1, modelComplexity: 1,
+    minDetectionConfidence: 0.6, minTrackingConfidence: 0.5
+  });
+  handsDetector.onResults(onHands);
+  return handsDetector.initialize().then(() => { handsReady = true; });
+}
+
+// camera-picture position (0..1) -> screen pixels (cover-fit + mirror)
+function toScreen(p) {
+  const W = canvas.width, H = canvas.height;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const s = Math.max(W / vw, H / vh);
+  return { x: W - ((W - vw * s) / 2 + p.x * vw * s),
+           y: (H - vh * s) / 2 + p.y * vh * s };
+}
+
+function endStroke() {
+  if (pts.length) lastStrokePt = pts[pts.length - 1];
+  lastStrokeEnd = performance.now();
+  penDown = false; pts = []; releasedSince = 0;
+}
+
+function onHands(results) {
+  const now = performance.now();
+  const lm = results.multiHandLandmarks && results.multiHandLandmarks[0];
+  if (!lm) {
+    // hand vanished for a frame: do NOT lift the pen straight away
+    if (penDown && now - lastSeen > 350) endStroke();
+    return;
+  }
+  const gap = now - lastSeen;
+  lastSeen = now;
+
+  // distances measured in real camera pixels, not 0..1 (the picture isn't square)
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const d = (a, b) => Math.hypot((a.x - b.x) * vw, (a.y - b.y) * vh);
+
+  // landmarks: 0 wrist, 4 thumb tip, 6 index middle joint, 8 index tip, 9 middle knuckle
+  const ratio    = d(lm[4], lm[8]) / d(lm[0], lm[9]);   // pinch relative to hand size
+  const indexOut = d(lm[0], lm[8]) > d(lm[0], lm[6]);   // index finger is extended
+  // smooth the pinch reading so one bad tracker frame can't flip the pen
+  pinchSmooth = gap > 500 ? ratio : pinchSmooth * 0.5 + ratio * 0.5;
+  handRatio = pinchSmooth;
+  if (statusEl.textContent) setStatus('');               // hand found: hide the message
+
+  const p = toScreen({ x: (lm[4].x + lm[8].x) / 2, y: (lm[4].y + lm[8].y) / 2 });
+  handTarget.x = p.x; handTarget.y = p.y;
+  if (gap > 500) {   // hand just appeared: snap everything to it, no streaks
+    ease.x = brush.x = star.x = p.x;
+    ease.y = brush.y = star.y = p.y;
+  }
+
+  if (!penDown) {
+    // only check "index extended" when the pen goes down, not mid-stroke
+    if (pinchSmooth < PINCH_DOWN && indexOut) { penDown = true; newStroke = true; releasedSince = 0; }
+  } else if (pinchSmooth > PINCH_UP) {
+    if (!releasedSince) releasedSince = now;
+    if (now - releasedSince > RELEASE_MS) endStroke();   // open for long enough: lift
+  } else {
+    releasedSince = 0;   // back in the middle zone: still pinching
+  }
+}
+
+// Erase = subtract from the fog canvas with destination-out
+function eraseDot(x, y) {
+  fogCtx.save();
+  fogCtx.globalCompositeOperation = 'destination-out';
+  fogCtx.fillStyle = '#000';
+  fogCtx.beginPath();
+  fogCtx.arc(x, y, brushRadius * DPR, 0, Math.PI * 2);
+  fogCtx.fill();
+  fogCtx.restore();
+}
+
+function eraseSegment() {
+  const n = pts.length;
+  const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+  fogCtx.save();
+  fogCtx.globalCompositeOperation = 'destination-out';
+  fogCtx.strokeStyle = '#000';
+  fogCtx.lineWidth = brushRadius * 2 * DPR;
+  fogCtx.lineCap = 'round';
+  fogCtx.lineJoin = 'round';
+  fogCtx.beginPath();
+  if (n === 2) {
+    const m = mid(pts[0], pts[1]);
+    fogCtx.moveTo(pts[0].x, pts[0].y);
+    fogCtx.lineTo(m.x, m.y);
+  } else {
+    // curve through the midpoints of each pair, so corners come out smooth
+    const a = mid(pts[n - 3], pts[n - 2]), b = mid(pts[n - 2], pts[n - 1]);
+    fogCtx.moveTo(a.x, a.y);
+    fogCtx.quadraticCurveTo(pts[n - 2].x, pts[n - 2].y, b.x, b.y);
+  }
+  fogCtx.stroke();
+  fogCtx.restore();
+}
+
+function updateHand() {
+  // feed the tracker one frame at a time, only when the last one has finished
+  if (handsReady && !handsBusy) {
+    handsBusy = true;
+    handsDetector.send({ image: video }).finally(() => { handsBusy = false; });
+  }
+
+  ease.x += (handTarget.x - ease.x) * 0.45;   ease.y += (handTarget.y - ease.y) * 0.45;
+  star.x += (handTarget.x - star.x) * 0.55;   star.y += (handTarget.y - star.y) * 0.55;
+
+  if (!penDown) return;
+  if (newStroke) {
+    newStroke = false;
+    const rejoin = lastStrokePt &&
+      performance.now() - lastStrokeEnd < 300 &&
+      Math.hypot(ease.x - lastStrokePt.x, ease.y - lastStrokePt.y) < 0.1 * canvas.width;
+    if (rejoin) {
+      // pen flickered off and on: carry on from where the line stopped
+      brush.x = lastStrokePt.x; brush.y = lastStrokePt.y;
+      pts = [{ x: brush.x, y: brush.y }];
+    } else {
+      brush.x = ease.x; brush.y = ease.y;
+      pts = [{ x: brush.x, y: brush.y }];
+      eraseDot(brush.x, brush.y);
+    }
+    return;
+  }
+  brush.x += (ease.x - brush.x) * 0.22;
+  brush.y += (ease.y - brush.y) * 0.22;
+  const last = pts[pts.length - 1];
+  // ignore movement smaller than 0.06% of the screen width (hand tremor)
+  if (Math.hypot(brush.x - last.x, brush.y - last.y) >= 0.0006 * canvas.width) {
+    pts.push({ x: brush.x, y: brush.y });
+    eraseSegment();
+  }
+}
+
+// small glowing star at the pinch point
+function drawStar() {
+  if (performance.now() - lastSeen > 250) return;   // hand not visible
+  const r = (penDown ? 9 : 6) * DPR;
+  const x = star.x, y = star.y;
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r * 2.6);
+  g.addColorStop(0, 'rgba(255,255,255,0.95)');
+  g.addColorStop(0.4, 'rgba(255,244,200,0.35)');
+  g.addColorStop(1, 'rgba(255,244,200,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(x - r * 2.6, y - r * 2.6, r * 5.2, r * 5.2);
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {   // 4-point sparkle: long, short, long, short...
+    const a = i * Math.PI / 4 - Math.PI / 2;
+    const rad = i % 2 === 0 ? r : r * 0.3;
+    ctx.lineTo(x + Math.cos(a) * rad, y + Math.sin(a) * rad);
+  }
+  ctx.closePath();
+  ctx.fillStyle = '#fff';
+  ctx.fill();
+}
+
+// ---------- Start: must happen from a real click ----------
+async function start() {
+  errorEl.textContent = '';
+
+  if (typeof FaceDetection === 'undefined' || typeof Hands === 'undefined') {
+    errorEl.textContent = 'Face or hand tracking failed to load. Check your internet connection and reload the page.';
+    return;
+  }
+
+  if (location.protocol === 'file:') {
+    errorEl.textContent = 'This file was opened by double-clicking. The camera only works on https or localhost. Run a local server (see the steps in chat).';
+    return;
+  }
+
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
+      // Browsers filter out breathing sounds by default. Turn all three filters off.
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+  } catch (err) {
+    if (err.name === 'NotAllowedError' || err.name === 'SecurityError') {
+      errorEl.textContent = 'Camera or microphone access was refused. Allow both in your browser\'s site settings, then press Start again.';
+    } else if (err.name === 'NotFoundError') {
+      errorEl.textContent = 'No camera or microphone was found on this device.';
+    } else {
+      errorEl.textContent = 'Could not start the camera: ' + err.name;
+    }
+    return;
+  }
+
+  video.srcObject = stream;
+  await video.play();
+  setupAudio(stream);
+
+  startEl.style.display = 'none';
+  canvas.style.display = 'block';
+  resize();
+  // until a face is found, fog blooms from the middle of the screen
+  fogCenter.x = mouthTarget.x = canvas.width / 2;
+  fogCenter.y = mouthTarget.y = canvas.height / 2;
+  // Load the two trackers one after the other (safer than both at once)
+  setStatus('Loading face tracking…');
+  initFace()
+    .then(() => { setStatus('Loading hand tracking… (first time can take a while)'); return initHands(); })
+    .then(() => setStatus('Ready. Hold up your hand, index finger out.'))
+    .catch(err => { setStatus('Tracking failed to load: ' + err); throw err; });
+  rafId = requestAnimationFrame(frame);
+}
+
+// ---------- Go back to the start screen ----------
+function stop() {
+  cancelAnimationFrame(rafId);
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (audioCtx) audioCtx.close();
+  audioCtx = null; analyser = null;
+  if (faceDetector) faceDetector.close();
+  faceDetector = null; faceReady = false; faceBusy = false;
+  if (handsDetector) handsDetector.close();
+  handsDetector = null; handsReady = false; handsBusy = false;
+  endStroke(); lastSeen = -99999;
+  setStatus('');
+  spaceHeld = false;
+  stream = null;
+  canvas.style.display = 'none';
+  startEl.style.display = 'flex';
+}
+
+// ---------- Layer 1: the camera, mirrored like a real mirror ----------
+// "c" is whichever canvas we want to draw the camera onto
+function drawCamera(c) {
+  const W = c.canvas.width, H = c.canvas.height;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || !vh) return;
+
+  // "cover" fit: fill the screen, crop the overflow, never stretch
+  const s = Math.max(W / vw, H / vh);
+  const dw = vw * s, dh = vh * s;
+
+  c.save();
+  c.translate(W, 0);   // move to the right edge...
+  c.scale(-1, 1);      // ...and flip horizontally
+  c.drawImage(video, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  c.restore();
+}
+
+// ---------- Layer 3: the frost ----------
+// Build a blurred, brightened, tinted copy of the camera, then cut it
+// with the fog canvas so it only shows where there is fog.
+function drawFrost() {
+  const W = frostCanvas.width, H = frostCanvas.height;
+  frostCtx.clearRect(0, 0, W, H);
+
+  // 1. blurred + brightened camera (blur size scales with DPR)
+  frostCtx.filter = 'blur(' + (FROST_BLUR * DPR) + 'px) brightness(' + FROST_BRIGHT + ')';
+  drawCamera(frostCtx);
+  frostCtx.filter = 'none';
+
+  // 2. blur makes the screen edges fade out, so put tint colour behind them
+  frostCtx.globalCompositeOperation = 'destination-over';
+  frostCtx.fillStyle = FROST_TINT;
+  frostCtx.fillRect(0, 0, W, H);
+
+  // 3. mix white-ish tint on top so it reads as fog, not just blur
+  frostCtx.globalCompositeOperation = 'source-over';
+  frostCtx.globalAlpha = FROST_WHITE;
+  frostCtx.fillStyle = FROST_TINT;
+  frostCtx.fillRect(0, 0, W, H);
+  frostCtx.globalAlpha = 1;
+
+  // 4. the mask: keep frost only where the fog canvas has fog
+  frostCtx.globalCompositeOperation = 'destination-in';
+  frostCtx.drawImage(fogCanvas, 0, 0);
+  frostCtx.globalCompositeOperation = 'source-over';
+
+  // 5. put the finished frost on the screen
+  ctx.drawImage(frostCanvas, 0, 0);
+}
+
+// ---------- The loop that runs every frame ----------
+function frame() {
+  drawCamera(ctx);   // layer 1: the clear mirror
+  updateBreath();    // listen to the mic, add fog to the fog canvas
+  updateFace();      // find the mouth, move the fog centre toward it
+  updateHand();      // track the hand, erase fog while pinching
+  drawFrost();       // layers 2 + 3: fog mask and frost on top
+  drawStar();        // the glowing star on your fingertip, on top of everything
+  rafId = requestAnimationFrame(frame);
+}
+
+// ---------- Wire up the controls ----------
+goBtn.addEventListener('click', start);
+window.addEventListener('keydown', e => {
+  lastKeyTime = performance.now();   // so typing is not mistaken for breath
+  if (!stream) return;
+  if (e.key === 'Escape') stop();
+  else if (e.code === 'Space') { spaceHeld = true; e.preventDefault(); }
+  else if (e.key === 'c' || e.key === 'C') resetFog();
+  else if (e.key === 'd' || e.key === 'D') {
+    showDebug = !showDebug;
+    debugEl.style.display = showDebug ? 'block' : 'none';
+  }
+});
+window.addEventListener('keyup', e => {
+  if (e.code === 'Space') spaceHeld = false;
+});
+</script>
+</body>
+</html>
